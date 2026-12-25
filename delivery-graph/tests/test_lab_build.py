@@ -67,6 +67,21 @@ class LabBuild(unittest.TestCase):
         self.assertIn('"blocked"', plan)
         self.assertIn('"T1"', plan)
 
+    def test_table_requirements_ignores_prose_r_number(self):
+        (self.packet / 'REQUIREMENTS.md').write_text(
+            '| ID | Requirement | Priority |\n'
+            '|---|---|---|\n'
+            '| R1.1 | Parse tables | must |\n\n'
+            'See also R2 in notes. AC1 passes.\n'
+        )
+        self.fake("import os; os.mkdir('candidate'); open('candidate/a','w').write('x'); print('{\"type\":\"thread.started\"}'); print('{\"type\":\"turn.started\"}'); print('{\"type\":\"turn.completed\"}')")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = (self.out / 'PLAN.md').read_text()
+        self.assertIn('"R1.1"', plan)
+        self.assertNotIn('"R2"', plan)
+        self.assertIn('"AC1"', plan)
+
     def test_failed_or_malformed_event_refused(self):
         self.fake("import os; os.mkdir('candidate'); open('candidate/a','w').write('x'); print('{\"type\":\"thread.started\"}'); print('{\"type\":\"turn.started\"}'); print('{\"type\":\"turn.failed\"}'); print('{\"type\":\"turn.completed\"}')")
         self.assertNotEqual(self.invoke().returncode, 0)

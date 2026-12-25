@@ -4758,9 +4758,14 @@ def _find_requirements_file(plan_path, repo):
 
 def _validate_requirements(args, graph, repo):
     """Return (errors, warnings) from checking task traces_to against REQUIREMENTS.md."""
-    import requirements
-
     explicit = getattr(args, "requirements", None)
+    try:
+        import requirements
+    except ImportError as exc:
+        if explicit is not None:
+            return ["cannot check requirements: requirements module unavailable (%s)" % exc], []
+        return [], ["requirement IDs were not checked: requirements module unavailable (%s)" % exc]
+
     if explicit is not None:
         if not explicit.strip():
             return ["requirements file path must not be empty"], []
@@ -4768,7 +4773,7 @@ def _validate_requirements(args, graph, repo):
         try:
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             return ["cannot read requirements file %s: %s" % (path, exc)], []
     else:
         path = _find_requirements_file(args.plan, repo)
@@ -4778,7 +4783,7 @@ def _validate_requirements(args, graph, repo):
         try:
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             return [], ["requirement IDs were not checked: cannot read %s (%s)" % (path, exc)]
 
     ids = requirements.parse(text)

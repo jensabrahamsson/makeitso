@@ -16,6 +16,11 @@ import subprocess
 import sys
 import threading
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import requirements
+
 FILES = ('REQUIREMENTS.md', 'Interface.md', 'Engineering.md', 'Brief.md')
 MAKEITSO = str(Path(__file__).resolve().with_name('makeitso'))
 STAGE = 'input'
@@ -117,12 +122,12 @@ def main():
     git_config = (repo / '.git' / 'config').read_bytes()
     STAGE = 'dispatch'
     text = inputs['REQUIREMENTS.md'].decode('utf-8')
-    requirements = sorted(set(re.findall(r'(?<![A-Za-z0-9])R[0-9]+(?![A-Za-z0-9])', text)))
+    req_ids = list(requirements.parse(text)) or sorted(set(re.findall(r'(?<![A-Za-z0-9])R[0-9]+(?![A-Za-z0-9])', text)))
     criteria = sorted(set(re.findall(r'(?<![A-Za-z0-9])AC[0-9]+(?![A-Za-z0-9])', text)))
-    if not requirements or not criteria:
+    if not req_ids or not criteria:
         raise ValueError('REQUIREMENTS.md must contain at least one R and AC identifier')
     def task(tid, title, scope, blocked):
-        return dict(id=tid, title=title, traces_to=requirements, acceptance_criteria=criteria,
+        return dict(id=tid, title=title, traces_to=req_ids, acceptance_criteria=criteria,
                     blocked_by=blocked, scope=[scope], status='ready' if not blocked else 'blocked',
                     branch=None, base_sha=None, tip_sha=None, worktree=None, review=None,
                     verifications=[], repair={'max_attempts': 3, 'attempts': []}, landed=None)

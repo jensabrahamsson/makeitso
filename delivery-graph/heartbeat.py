@@ -444,7 +444,7 @@ def _is_loaded(ctx, spec):
 # install / uninstall / status
 # --------------------------------------------------------------------------
 
-PINNED_FILES = ("jstack_cli.py", "heartbeat.py")  # jstack_cli imports heartbeat + stdlib only
+PINNED_FILES = ("jstack_cli.py", "heartbeat.py", "requirements.py")  # jstack_cli imports heartbeat, requirements + stdlib only
 
 
 def _pin_code(spec):

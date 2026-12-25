@@ -5,38 +5,96 @@ Standard library only; no imports from jstack_cli.
 
 import re
 
-_ID_PATTERN = r"(?:REQ|R)[-_]?\d+(?:[A-Za-z]+|(?:\.\d+)+)?"
+_ID_PATTERN = r"(?:REQ|R)[-_]?[0-9]+(?:[A-Za-z]+|(?:\.[0-9]+)+)?"
+_ID_RE = re.compile(_ID_PATTERN)
 _FULL_ID_RE = re.compile(r"^" + _ID_PATTERN + r"$")
-_LEADING_ID_RE = re.compile(
-    r"^(?P<open>\*\*`|`\*\*|__`|`__|\*\*|__|`)?"
-    r"(?P<id>" + _ID_PATTERN + r")"
-    r"(?P<trail>:)?"
-    r"(?P<close>`\*\*|\*\*`|`__|__`|\*\*|__|`)?"
-    r"(?=$|[\s:;,\)—–\(]|\.(?=$|\s))"
-)
+_MD_LINK_RE = re.compile(r"^\[([^\[\]]+)\]\((?:[^()\n]|\([^()\n]*\))+\)$")
 
-_OPEN_FENCE_BACKTICK_RE = re.compile(r"^\s{0,3}(`{3,})([^`]*)$")
-_OPEN_FENCE_TILDE_RE = re.compile(r"^\s{0,3}(~{3,})(.*)$")
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
-_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
-_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+_OPEN_FENCE_BACKTICK_RE = re.compile(r"^[ ]{0,3}(`{3,})([^`]*)$")
+_OPEN_FENCE_TILDE_RE = re.compile(r"^[ ]{0,3}(~{3,})(.*)$")
+_HEADING_RE = re.compile(r"^[ ]{0,3}(#{1,6})[ \t]+(.*)$")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
+
+_IGNORED_SECTIONS = frozenset({
+    "non-goals",
+    "non goals",
+    "out of scope",
+    "change history",
+    "changelog",
+    "history",
+    "open questions",
+    "reserved decisions",
+})
 
 
 def _strip_md_wrappers(text):
     """Strip surrounding whitespace and Markdown bold or backtick markers."""
     s = text.strip()
+    start = 0
+    end = len(s)
     while True:
-        if len(s) >= 4 and (
-            (s.startswith("**") and s.endswith("**"))
-            or (s.startswith("__") and s.endswith("__"))
+        while start < end and s[start].isspace():
+            start += 1
+        while end > start and s[end - 1].isspace():
+            end -= 1
+        length = end - start
+        if length >= 4 and (
+            (s.startswith("**", start) and s.endswith("**", start, end))
+            or (s.startswith("__", start) and s.endswith("__", start, end))
         ):
-            s = s[2:-2].strip()
-        elif len(s) >= 2 and s.startswith("`") and s.endswith("`"):
-            s = s[1:-1].strip()
+            start += 2
+            end -= 2
+        elif length >= 2 and s[start] == "`" and s[end - 1] == "`":
+            start += 1
+            end -= 1
         else:
             break
-    return s
+    return s[start:end]
+
+
+def _strip_trailing_hashes(text):
+    """Strip optional CommonMark closing '#' sequence from an ATX heading body."""
+    s = text.rstrip(" \t")
+    trimmed = s.rstrip("#")
+    if trimmed != s and (not trimmed or trimmed[-1] in (" ", "\t")):
+        return trimmed.rstrip(" \t")
+    return text
+
+
+def _find_comment_start(line, pos):
+    """Find the index of the next '<!--' outside inline code spans, or -1."""
+    n = len(line)
+    i = pos
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and line[i + 1] == "`":
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            tick_len = j - i
+            k = j
+            closed_at = -1
+            while k < n:
+                if line[k] == "`":
+                    m = k
+                    while m < n and line[m] == "`":
+                        m += 1
+                    if m - k == tick_len:
+                        closed_at = m
+                        break
+                    k = m
+                else:
+                    k += 1
+            i = closed_at if closed_at != -1 else j
+            continue
+        if line.startswith("<!--", i):
+            return i
+        i += 1
+    return -1
 
 
 def _visible_lines(text):
@@ -47,13 +105,12 @@ def _visible_lines(text):
     for raw_line in text.splitlines():
         if fence is not None:
             fchar, flen = fence
-            stripped = raw_line.strip()
-            leading = raw_line[: len(raw_line) - len(raw_line.lstrip())]
+            leading_len = len(raw_line) - len(raw_line.lstrip(" "))
+            rest = raw_line[leading_len:].rstrip(" \t")
             if (
-                len(stripped) >= flen
-                and all(ch == fchar for ch in stripped)
-                and "\t" not in leading
-                and len(leading) <= 3
+                leading_len <= 3
+                and len(rest) >= flen
+                and all(ch == fchar for ch in rest)
             ):
                 fence = None
             continue
@@ -75,7 +132,7 @@ def _visible_lines(text):
                     in_comment = False
                     pos = end + 3
             else:
-                start = raw_line.find("<!--", pos)
+                start = _find_comment_start(raw_line, pos)
                 if start == -1:
                     parts.append(raw_line[pos:])
                     pos = n
@@ -136,21 +193,68 @@ def _is_separator_row(line):
     return bool(cells) and all(_SEP_CELL_RE.match(cell) for cell in cells)
 
 
+def _extract_table_id(cell):
+    """Return a requirement ID from a table first cell, or None."""
+    s = cell.strip()
+    # Allow bold wrappers around a link, e.g. **[REQ-12](url)**,
+    # without unwrapping links inside inline code (`[REQ-12](url)`).
+    while len(s) >= 4 and (
+        (s.startswith("**") and s.endswith("**"))
+        or (s.startswith("__") and s.endswith("__"))
+    ):
+        s = s[2:-2].strip()
+    link = _MD_LINK_RE.fullmatch(s)
+    if link:
+        candidate = _strip_md_wrappers(link.group(1))
+    else:
+        candidate = _strip_md_wrappers(cell)
+    return candidate if _FULL_ID_RE.fullmatch(candidate) else None
+
+
 def _extract_leading_id(rest):
     """Return a leading requirement ID from a list item or heading body, or None."""
     s = rest.lstrip()
-    m = _LEADING_ID_RE.match(s)
+    opened = []
+    pos = 0
+    if s.startswith("`"):
+        opened.append("`")
+        pos = 1
+        if s.startswith(("**", "__"), pos):
+            opened.append(s[pos : pos + 2])
+            pos += 2
+    elif s.startswith(("**", "__")):
+        opened.append(s[:2])
+        pos = 2
+        if s.startswith("`", pos):
+            opened.append("`")
+            pos += 1
+    m = _ID_RE.match(s, pos)
     if not m:
         return None
-    opened = m.group("open")
-    closed = m.group("close")
-    if closed is not None:
-        if opened is None or closed != opened[::-1]:
+    pos = m.end()
+    while opened:
+        expected = opened[-1]
+        if s.startswith(expected, pos):
+            pos += len(expected)
+            opened.pop()
+        elif pos < len(s) and s[pos] in (":", ".") and s.startswith(expected, pos + 1):
+            pos += 1 + len(expected)
+            opened.pop()
+        else:
+            break
+    if opened:
+        if len(opened) != 1 or opened[0] not in ("**", "__") or opened[0] not in s[pos:]:
             return None
-    elif opened is not None:
-        if opened not in ("**", "__") or opened not in s[m.end():]:
+    n = len(s)
+    if pos < n:
+        ch = s[pos]
+        if not (
+            ch.isspace()
+            or ch in ":;()"
+            or (ch == "." and (pos + 1 == n or s[pos + 1].isspace()))
+        ):
             return None
-    return m.group("id")
+    return m.group(0)
 
 
 def _record(mapping, req_id, priority):
@@ -168,13 +272,56 @@ def parse(text):
     """
     if not isinstance(text, str):
         return {}
-    lines = _visible_lines(text)
+    lines = _visible_lines(text.removeprefix("\ufeff"))
     result = {}
     in_table = False
     priority_col = None
+    ignored_level = None
     i = 0
     while i < len(lines):
         line = lines[i]
+        if in_table:
+            if (
+                not line.strip()
+                or "|" not in line
+                or _HEADING_RE.match(line)
+                or _LIST_ITEM_RE.match(line)
+            ):
+                in_table = False
+                priority_col = None
+            else:
+                if ignored_level is None:
+                    cells = _split_table_row(line)
+                    if cells:
+                        first = _extract_table_id(cells[0])
+                        if first is not None:
+                            prio = None
+                            if priority_col is not None and priority_col < len(cells):
+                                raw_prio = _strip_md_wrappers(cells[priority_col]).lower()
+                                if raw_prio not in ("", "-", "–", "—"):
+                                    prio = raw_prio
+                            _record(result, first, prio)
+                i += 1
+                continue
+        hm = _HEADING_RE.match(line)
+        if hm:
+            level = len(hm.group(1))
+            rest = _strip_trailing_hashes(hm.group(2))
+            title = " ".join(_strip_md_wrappers(rest).split()).lower()
+            if ignored_level is not None and level <= ignored_level:
+                ignored_level = None
+            if title in _IGNORED_SECTIONS:
+                if ignored_level is None:
+                    ignored_level = level
+            elif ignored_level is None:
+                req_id = _extract_leading_id(rest)
+                if req_id is not None:
+                    _record(result, req_id, None)
+            i += 1
+            continue
+        if ignored_level is not None:
+            i += 1
+            continue
         if i + 1 < len(lines) and "|" in line and _is_separator_row(lines[i + 1]):
             headers = _split_table_row(line)
             priority_col = None
@@ -184,31 +331,6 @@ def parse(text):
                     break
             in_table = True
             i += 2
-            continue
-        if in_table:
-            if not line.strip() or "|" not in line or _HEADING_RE.match(line):
-                in_table = False
-                priority_col = None
-            else:
-                cells = _split_table_row(line)
-                if cells:
-                    first = _strip_md_wrappers(cells[0])
-                    if _FULL_ID_RE.fullmatch(first):
-                        prio = None
-                        if priority_col is not None and priority_col < len(cells):
-                            raw_prio = _strip_md_wrappers(cells[priority_col]).lower()
-                            if raw_prio not in ("", "-", "—"):
-                                prio = raw_prio
-                        _record(result, first, prio)
-                i += 1
-                continue
-        m = _HEADING_RE.match(line)
-        if m:
-            rest = _TRAILING_HASHES_RE.sub("", m.group(1))
-            req_id = _extract_leading_id(rest)
-            if req_id is not None:
-                _record(result, req_id, None)
-            i += 1
             continue
         m = _LIST_ITEM_RE.match(line)
         if m:
@@ -255,9 +377,10 @@ def check(graph, ids):
             if entry in known:
                 covered.add(entry)
             else:
+                shown = repr(entry) if not entry or not entry.strip() else entry
                 errors.append(
                     "%s: traces_to unknown requirement %s (known: %s)"
-                    % (tid, entry, known_label)
+                    % (tid, shown, known_label)
                 )
     if has_tasks:
         for req_id, priority in known.items():
