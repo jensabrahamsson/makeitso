@@ -42,7 +42,12 @@ Stay sequential when:
   tickets in a tracker the project doesn't use. Creating issues on a
   shared tracker is outward-facing: check the mandate first.
 - Every task traces to requirement IDs and names the acceptance criteria
-  it proves. A task that traces to nothing is scope creep (§2).
+  it proves. A task that traces to nothing is scope creep (§2). `makeitso validate`
+  checks each task's `traces_to` against `REQUIREMENTS.md` (next to the
+  plan, then at the repo root, or pass `--requirements FILE`), failing
+  on unknown IDs and warning on uncovered `must` or unstated-priority
+  requirements; if no requirements file is found by default lookup or it
+  contains no recognisable IDs, `validate` warns once without failing.
 - Cut vertical slices: each task is small enough for one fresh context
   and verifiable on its own by a named check. A layer with no check of
   its own is not a task.
@@ -119,7 +124,7 @@ In the examples below, `makeitso` means the entry script `delivery-graph/makeits
 |---|---|
 | `makeitso init [--log F] [--requirements F] [--title T] [--until ISO] [--delivery-boundary TEXT] [--add-graph] [--heartbeat EVERY [--agent A] [--caffeinate]] [--dry-run]` | One-step setup from the delegated-autonomy templates (they must sit next to this skill): `--plan` from `templates/PLAN.md` with an empty graph (the template's example tasks removed), the generated view and, with `--until`, the mandate window line and a graph `mandate` object (`until`, optional `delivery_boundary`, `advance_allowed: false`); the log (default `LOG.md` next to the plan) with a first `makeitso init` line; `REQUIREMENTS.md` (default at the repo root). An existing file is never overwritten: it is kept and reported. An existing plan without a graph refuses unless `--add-graph`, which appends an empty graph section. Refuses `--heartbeat` or `--delivery-boundary` without `--until` and an `--until` without a timezone, before writing anything. Warns when the plan or log is not git-ignored. `--heartbeat` then runs `heartbeat install` with the same plan, log and `--until`; `--dry-run` writes nothing |
 | `makeitso version [--json]` | Print the core version and every host surface with its owner module and version (the README table). `--json` emits the machine-readable capabilities. Loads no plan, writes nothing. `makeitso --version` prints the core version only |
-| `makeitso validate` |
+| `makeitso validate [--requirements FILE]` | Validates the graph (unique IDs, dependencies, cycles, work areas, limits) and checks each task's `traces_to` against `REQUIREMENTS.md` (next to the plan, then the repo root, or `--requirements FILE`): unknown IDs exit 1, uncovered `must` or unstated-priority requirements warn, and a missing default file or one with no recognisable IDs prints a single warning without failing (an explicit `--requirements` file that is missing or unreadable exits 1) |
 | `makeitso ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
 | `makeitso check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), files changed from the recorded `base_sha` to `tip_sha` (or the branch head) outside `scope` plus `artifacts` (same prefix and glob rules as scope overlap; a diff that cannot be read is reported as `unknown`, never invented, and tasks already `integrated`/`verified`/`done` only get a warning), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (below), and restart warnings for that task (including worktree presence). Exits 1 when files outside scope and artifacts changed before integration, when such a task is not proven merged into its target, when no git repository is available, or when a `done` task has no landed record. Earlier statuses need no merge proof |
 | `makeitso status [--write]` | Validates the graph, prints the generated status view (including `MANDATE EXPIRED` when the mandate end has passed, named separately from any heartbeat expiry) and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |

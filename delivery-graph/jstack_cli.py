@@ -3634,7 +3634,10 @@ def main(argv=None, *, scheduled=None):
     version_p = sub.add_parser("version", help="print the core version and every surface with its owner module and version (the host plugin start/version surface)")
     version_p.add_argument("--json", action="store_true", dest="as_json",
                            help="emit machine-readable capabilities as JSON")
-    sub.add_parser("validate", help="validate ids, deps, cycles, scopes")
+    val_p = sub.add_parser("validate", help="validate ids, deps, cycles, scopes, requirement ids")
+    val_p.add_argument("--requirements", default=None, metavar="FILE",
+                       help="requirements file to check traces_to against "
+                            "(default: REQUIREMENTS.md next to the plan, then at the repo root)")
     inv = sub.add_parser("inventory", help="compare tracked inputs and outputs at a task's recorded commits")
     inv.add_argument("task")
     inv.add_argument("--expected-inputs", metavar="FILE",
@@ -4739,6 +4742,51 @@ def _run_quality(args, text, graph, repo):
     return 0 if preflight["ok"] else 1
 
 
+def _find_requirements_file(plan_path, repo):
+    """Default lookup: REQUIREMENTS.md next to the plan, then at the repo root."""
+    plan_dir = os.path.dirname(os.path.abspath(plan_path))
+    candidates = [os.path.join(plan_dir, "REQUIREMENTS.md")]
+    if repo:
+        repo_req = os.path.join(os.path.abspath(repo), "REQUIREMENTS.md")
+        if os.path.realpath(repo_req) != os.path.realpath(candidates[0]):
+            candidates.append(repo_req)
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _validate_requirements(args, graph, repo):
+    """Return (errors, warnings) from checking task traces_to against REQUIREMENTS.md."""
+    import requirements
+
+    explicit = getattr(args, "requirements", None)
+    if explicit is not None:
+        if not explicit.strip():
+            return ["requirements file path must not be empty"], []
+        path = explicit
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            return ["cannot read requirements file %s: %s" % (path, exc)], []
+    else:
+        path = _find_requirements_file(args.plan, repo)
+        if path is None:
+            return [], ["requirement IDs were not checked: no REQUIREMENTS.md found next to %s%s"
+                        % (args.plan, " or at repo root" if repo else "")]
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            return [], ["requirement IDs were not checked: cannot read %s (%s)" % (path, exc)]
+
+    ids = requirements.parse(text)
+    if not ids:
+        return [], ["requirement IDs were not checked: no recognisable requirement IDs in %s" % path]
+    return requirements.check(graph, ids)
+
+
 def _run(args):
     try:
         text, graph = load_plan(args.plan)
@@ -4757,9 +4805,11 @@ def _run(args):
         return _run_quality(args, text, graph, repo)
     if args.command == "validate":
         errors = validate(graph)
+        req_errors, req_warnings = _validate_requirements(args, graph, repo)
+        errors.extend(req_errors)
         if not errors:
             print_warnings(size_warnings(graph) + review_round_warnings(graph)
-                           + artifact_warnings(graph))
+                           + artifact_warnings(graph) + req_warnings)
         return report_errors(errors, "valid: %d tasks" % len(graph["tasks"]))
     if args.command == "ready":
         errors = validate(graph)

@@ -268,7 +268,10 @@ The CLI is the repo's `delivery-graph/makeitso` entry point. Commands:
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
 `quality`, `verify-coverage`, `inventory`, `agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
-`session` (`start`, `stop`, `status`). Run `python3 delivery-graph/makeitso --help`
+`session` (`start`, `stop`, `status`). `validate` also checks each task's
+`traces_to` against `REQUIREMENTS.md` (override with `--requirements FILE`),
+failing on unknown requirement IDs and warning on uncovered `must`
+requirements. Run `python3 delivery-graph/makeitso --help`
 for flags. Invoke it by path or put `delivery-graph` on `PATH`.
 
 ### The core ideas in `openai-usage`
