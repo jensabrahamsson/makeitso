@@ -3638,6 +3638,13 @@ def main(argv=None, *, scheduled=None):
     val_p.add_argument("--requirements", default=None, metavar="FILE",
                        help="requirements file to check traces_to against "
                             "(default: REQUIREMENTS.md next to the plan, then at the repo root)")
+    req_p = sub.add_parser("requirements", help="status of each requirement (not started, in progress, "
+                           "unverified, verified or landed) with its tasks, commit and evidence; "
+                           "derived from the graph and git, read-only")
+    req_p.add_argument("--requirements", default=None, metavar="FILE",
+                       help="requirements file (default lookup as for validate)")
+    req_p.add_argument("--json", action="store_true", dest="as_json",
+                       help="print one JSON object instead of the table")
     inv = sub.add_parser("inventory", help="compare tracked inputs and outputs at a task's recorded commits")
     inv.add_argument("task")
     inv.add_argument("--expected-inputs", metavar="FILE",
@@ -4756,46 +4763,254 @@ def _find_requirements_file(plan_path, repo):
     return None
 
 
-def _validate_requirements(args, graph, repo):
-    """Return (errors, warnings) from checking task traces_to against REQUIREMENTS.md."""
-    explicit = getattr(args, "requirements", None)
-    try:
-        import requirements
-    except ImportError as exc:
-        if explicit is not None:
-            return ["cannot check requirements: requirements module unavailable (%s)" % exc], []
-        return [], ["requirement IDs were not checked: requirements module unavailable (%s)" % exc]
+def _requirements_text(args, repo):
+    """Locate and read the requirements file: the one lookup validate and requirements share.
 
+    Returns (text, path, errors, warnings). text is None when nothing could be
+    read; then errors hold an explicit --requirements problem and warnings hold
+    the default-lookup skip. Messages are the ones validate has always printed.
+    """
+    explicit = getattr(args, "requirements", None)
     if explicit is not None:
         if not explicit.strip():
-            return ["requirements file path must not be empty"], []
+            return None, None, ["requirements file path must not be empty"], []
         path = explicit
         try:
             with open(path, encoding="utf-8") as handle:
-                text = handle.read()
+                return handle.read(), path, [], []
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return ["cannot read requirements file %s: %s" % (path, exc)], []
-    else:
-        path = _find_requirements_file(args.plan, repo)
-        if path is None:
-            return [], ["requirement IDs were not checked: no REQUIREMENTS.md found next to %s%s"
-                        % (args.plan, " or at repo root" if repo else "")]
-        try:
-            with open(path, encoding="utf-8") as handle:
-                text = handle.read()
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return [], ["requirement IDs were not checked: cannot read %s (%s)" % (path, exc)]
+            return None, path, ["cannot read requirements file %s: %s" % (path, exc)], []
+    path = _find_requirements_file(args.plan, repo)
+    if path is None:
+        return None, None, [], ["requirement IDs were not checked: no REQUIREMENTS.md found next to %s%s"
+                                % (args.plan, " or at repo root" if repo else "")]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read(), path, [], []
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return None, path, [], ["requirement IDs were not checked: cannot read %s (%s)" % (path, exc)]
 
+
+def _validate_requirements(args, graph, repo):
+    """Return (errors, warnings) from checking task traces_to against REQUIREMENTS.md."""
+    try:
+        import requirements
+    except ImportError as exc:
+        if getattr(args, "requirements", None) is not None:
+            return ["cannot check requirements: requirements module unavailable (%s)" % exc], []
+        return [], ["requirement IDs were not checked: requirements module unavailable (%s)" % exc]
+
+    text, path, errors, warnings = _requirements_text(args, repo)
+    if text is None:
+        return errors, warnings
     ids = requirements.parse(text)
     if not ids:
         return [], ["requirement IDs were not checked: no recognisable requirement IDs in %s" % path]
     return requirements.check(graph, ids)
 
 
+def _passing_checks(graph, task, revision, repo):
+    """One bool per passing check at revision: True when the CLI ran it.
+
+    Task records count when they passed at that revision. Shared candidate
+    passes count only when they are usable for this task (the same test
+    that gives them coverage), and those are cli-run by construction.
+    """
+    checks = []
+    for ver in task.get("verifications") or []:
+        if isinstance(ver, dict) and ver.get("result") == "pass" \
+                and _same_revision(ver.get("revision"), revision):
+            checks.append(is_valid_cli_run_verification(ver))
+    if repo and _quality is not None:
+        for record in _quality.shared_decisions(graph, task, revision, repo):
+            if record.get("result") == "pass" and not record.get("timed_out") \
+                    and _same_revision(record.get("revision"), revision):
+                checks.append(True)
+    return checks
+
+
+def _shared_failures(graph, task, revision, repo):
+    """(check id, "failed" or "timed out", shared run id) for each usable shared decision at
+    revision that covers the task and did not pass. Empty without a repo or the quality module.
+    """
+    if not repo or _quality is None or not revision:
+        return []
+    failures = []
+    for record in _quality.shared_decisions(graph, task, revision, repo):
+        timed_out = bool(record.get("timed_out"))
+        if not timed_out and record.get("result") == "pass":
+            continue
+        failures.append((record.get("check_id") or "free-argv",
+                         "timed out" if timed_out else "failed", record.get("id")))
+    return failures
+
+
+def _shared_revisions(graph, task, repo):
+    """Distinct revisions with a usable shared decision covering task, in recording
+    order, including revisions with no task record. Empty without a repo or the
+    quality module. Usability is the same test _shared_failures applies, run at
+    each candidate revision the graph's shared records name.
+    """
+    if not repo or _quality is None:
+        return []
+    revisions = []
+    for record in _quality.shared_records(graph):
+        revision = record.get("revision")
+        if not isinstance(revision, str) or not revision \
+                or any(_same_revision(revision, seen) for seen in revisions):
+            continue
+        if _quality.shared_decisions(graph, task, revision, repo):
+            revisions.append(revision)
+    return revisions
+
+
+def _is_commit_proof(repo, revision):
+    """None without a repository; otherwise True only when revision is a commit in it."""
+    if not repo:
+        return None
+    return _is_commit(repo, revision)
+
+
+def _landing_tree_proof(graph, task, repo):
+    """The done gate's candidate-tree rule. done_landing_tree_errors cannot run without a repo."""
+    if not repo:
+        return []
+    return done_landing_tree_errors(graph, task, repo)
+
+
+def _tree_equal_proof(repo, left, right):
+    """True when both commits exist with the same tree; None without a repo or when unreadable."""
+    if not repo:
+        return None
+    return _trees_equal(repo, left, right)
+
+
+def _contains_proof(repo, older, newer):
+    """True when older is an ancestor of (or equal to) newer; None without a repo."""
+    if not repo:
+        return None
+    if not (_is_commit(repo, older) and _is_commit(repo, newer)):
+        return False
+    return _ancestor(repo, older, newer)
+
+
+def _requirement_proof(graph, repo):
+    import requirements  # lazy, like every optional module here
+    target = delivery_branch(graph)
+    candidate = graph.get("candidate_sha")
+    if not isinstance(candidate, str) or not candidate:
+        candidate = None
+    return requirements.Proof(
+        candidate=candidate,
+        has_repo=bool(repo),
+        verify=lambda task, revision, what: verification_errors(task, revision, what, graph, repo),
+        passing=lambda task, revision: _passing_checks(graph, task, revision, repo),
+        landed=lambda task: is_merged(task, repo, target),
+        landing_tree=lambda task: _landing_tree_proof(graph, task, repo),
+        quality=lambda task, revision: quality_transition_errors(graph, task, repo, revision, "candidate"),
+        contains=lambda older, newer: _contains_proof(repo, older, newer),
+        tree_equal=lambda left, right: _tree_equal_proof(repo, left, right),
+        shared_failures=lambda task, revision: _shared_failures(graph, task, revision, repo),
+        shared_revisions=lambda task: _shared_revisions(graph, task, repo),
+        is_commit=lambda revision: _is_commit_proof(repo, revision),
+    )
+
+
+def _evidence_text(evidence):
+    cli_run, recorded = evidence["cli_run"], evidence["recorded"]
+    total = cli_run + recorded
+    if not total:
+        return "none"
+    parts = []
+    if cli_run:
+        parts.append("%d cli-run" % cli_run)
+    if recorded:
+        parts.append("%d recorded by hand" % recorded)
+    return "%d passing (%s)" % (total, ", ".join(parts))
+
+
+def _requirements_table(results):
+    headers = ["ID", "PRIORITY", "STATUS", "TASKS", "CRITERIA", "COMMIT", "EVIDENCE"]
+    cells = []
+    for row in results:
+        tasks = ", ".join("%s %s" % (t["id"], t["status"]) for t in row["tasks"]) or "-"
+        cells.append([row["id"], row["priority"] or "-", row["status"], tasks,
+                      ", ".join(row["criteria"]) or "-",
+                      row["commit"][:7] if row["commit"] else "-",
+                      _evidence_text(row["evidence"])])
+    table = [headers] + cells
+    widths = [max(len(line[i]) for line in table) for i in range(len(headers))]
+
+    def fmt(line):
+        return "  ".join(value.ljust(width) for value, width in zip(line, widths)).rstrip()
+
+    lines = [fmt(headers)]
+    for row, cell in zip(results, cells):
+        lines.append(fmt(cell))
+        lines.extend("  - %s" % reason for reason in row["reasons"])
+    return "\n".join(lines)
+
+
+def _requirements_emit(args, results, summary, warnings, errors):
+    """Print the status rows as a text table or one JSON object; return the exit code.
+
+    summary is None when no status could be computed (invalid graph, unreadable
+    file, missing module, missing plan); the JSON summary is then null too.
+    """
+    if args.as_json:
+        payload = {"requirements": results, "summary": summary,
+                   "warnings": warnings, "errors": errors}
+        print(json.dumps(payload, indent=2, ensure_ascii=True))
+        return 1 if errors else 0
+    for warn in warnings:
+        print("warning: %s" % warn)
+    if results:
+        print(_requirements_table(results))
+    if summary is not None and (results or not errors):
+        print("%d of %d requirements verified or landed"
+              % (summary["verified_or_landed"], summary["total"]))
+    return report_errors(errors)
+
+
+def _requirements_command(args, graph, repo):
+    """`makeitso requirements`: status per requirement, derived from the graph and git.
+
+    Read-only: never writes the plan and takes no lock. An invalid graph or an
+    unreadable explicit requirements file reports errors only (exit 1). Unknown
+    IDs in traces_to show the table, then the errors (exit 1). With no file, or
+    no IDs in it, the rows are the IDs tasks trace to, with one warning.
+    """
+    try:
+        import requirements
+    except ImportError as exc:
+        return _requirements_emit(args, [], None, [],
+                                  ["requirements command needs requirements.py (%s)" % exc])
+    text, path, load_errors, load_warnings = _requirements_text(args, repo)
+    blocking = validate(graph) + load_errors
+    if blocking:
+        return _requirements_emit(args, [], None, [], blocking)
+    tasks = [task for task in graph.get("tasks") or [] if isinstance(task, dict)]
+    ids = requirements.parse(text) if text is not None else {}
+    warnings, errors = [], []
+    if ids:
+        errors = requirements.check(graph, ids)[0]
+    else:
+        if text is not None:
+            reason = "requirement IDs were not checked: no recognisable requirement IDs in %s" % path
+        else:
+            reason = load_warnings[0] if load_warnings else "requirement IDs were not checked"
+        warnings.append("%s; the rows are the IDs that tasks trace to and may be incomplete" % reason)
+        ids = {tid: None for tid in requirements.traced_ids(tasks)}
+    results = requirements.derive(graph, ids, _requirement_proof(graph, repo))
+    return _requirements_emit(args, results, requirements.summarize(results), warnings, errors)
+
+
 def _run(args):
     try:
         text, graph = load_plan(args.plan)
     except PlanError as exc:
+        if args.command == "requirements" and args.as_json:
+            return _requirements_emit(args, [], None, [], [str(exc)])
         # CI gate on a repository without Makeitso: no plan file means no tasks.
         if args.command == "quality" and getattr(args, "quality_command", None) == "gate" \
                 and _gate_ci_mode(args) and not os.path.exists(args.plan):
@@ -4816,6 +5031,8 @@ def _run(args):
             print_warnings(size_warnings(graph) + review_round_warnings(graph)
                            + artifact_warnings(graph) + req_warnings)
         return report_errors(errors, "valid: %d tasks" % len(graph["tasks"]))
+    if args.command == "requirements":
+        return _requirements_command(args, graph, repo)
     if args.command == "ready":
         errors = validate(graph)
         if errors:

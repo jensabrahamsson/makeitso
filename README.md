@@ -263,7 +263,7 @@ a [log](delegated-autonomy/templates/LOG.md), a
   the briefs and runs the commands.
 
 The CLI is the repo's `delivery-graph/makeitso` entry point. Commands:
-`init`, `validate`, `ready`, `dispatch` (`--dry-run`), `check`, `status`, `start`
+`init`, `validate`, `requirements`, `ready`, `dispatch` (`--dry-run`), `check`, `status`, `start`
 (`--create`, `--adopt`), `transition`, `render`,
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
@@ -271,7 +271,11 @@ The CLI is the repo's `delivery-graph/makeitso` entry point. Commands:
 `session` (`start`, `stop`, `status`). `validate` also checks each task's
 `traces_to` against `REQUIREMENTS.md` (override with `--requirements FILE`),
 failing on unknown requirement IDs and warning on uncovered `must` (or
-unstated-priority) requirements. Run `python3 delivery-graph/makeitso --help`
+unstated-priority) requirements. `requirements` lists each requirement as not
+started, in progress, unverified, verified or landed, with its tasks, commit and
+evidence; the status is worked out from the graph and git each time and is never
+written into the plan. It covers only the acceptance criteria that tasks name, so compare
+them with the requirement. Run `python3 delivery-graph/makeitso --help`
 for flags. Invoke it by path or put `delivery-graph` on `PATH`.
 
 ### The core ideas in `openai-usage`

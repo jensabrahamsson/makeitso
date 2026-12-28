@@ -1071,26 +1071,27 @@ def shared_views(graph, task, check, revision, repo, current_hash, sources_now):
     return views, reasons
 
 
-def shared_pass_criteria(graph, task, revision, repo):
-    """Criteria ``task`` holds from usable shared passes at ``revision`` (DESIGN section 7).
+def shared_decisions(graph, task, revision, repo):
+    """The shared record that decides each check for ``task`` at ``revision``.
 
-    A shared record counts when it passed, covers the task and satisfies
+    Per check id, the latest usable record that covers the task decides,
+    pass or fail (DESIGN section 7). A record is usable when it satisfies
     every condition of section 6 (for a free-argv record, the
     check-independent ones; for a check record, its candidate-stage
-    command check must still exist). Failed, timed-out or stale records
-    add nothing. Empty when there are no shared records, so graphs
-    without the field keep their coverage exactly.
+    command check must still exist). Unusable records decide nothing.
+    Empty when there are no shared records, so graphs without the field
+    keep their coverage exactly.
     """
     records = shared_records(graph)
     tid = task.get("id")
     if not records or not revision or not repo or not tid:
-        return set()
+        return []
     resolved = resolve_policy(repo)
     policy = resolved.get("policy")
     current_hash = resolved.get("hash")
     sources_now = source_hashes(repo, policy, revision) if policy else None
     checks = {c.get("id"): c for c in effective_checks(graph, policy, task)}
-    covered, seen = set(), set()
+    decided, seen = [], set()
     for record in reversed(records):
         if tid not in _record_covers(record) or record.get("check_id") in seen:
             continue
@@ -1104,6 +1105,18 @@ def shared_pass_criteria(graph, task, revision, repo):
         if _shared_problems(record, task, check, revision, repo, current_hash, sources_now):
             continue
         seen.add(record.get("check_id"))
+        decided.append(record)
+    return decided
+
+
+def shared_pass_criteria(graph, task, revision, repo):
+    """Criteria ``task`` holds from usable shared passes at ``revision`` (DESIGN section 7).
+
+    Failed and timed-out decisions add nothing (see shared_decisions).
+    """
+    tid = task.get("id")
+    covered = set()
+    for record in shared_decisions(graph, task, revision, repo):
         if record.get("result") == "pass" and not record.get("timed_out"):
             covered.update(_record_covers(record).get(tid) or [])
     return covered
